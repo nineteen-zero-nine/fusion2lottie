@@ -74,9 +74,12 @@ lottie, notes = convert(parse(open("intro.comp").read()), fps=30)
 | `Background` (solid) | solid layer |
 | `Merge` (untransformed, Normal) | layer order |
 | `BezierSpline` keyframes | keyframes with the same easing, converted exactly |
+| stepped keys (`Step In`, `Step Out`) | hold keyframes |
 | expressions, and modifiers such as `Shake` | a keyframe per frame, from Fusion's own values (Resolve menu or `--samples`) |
 
-One tool's output feeding several tools is fine: Lottie has no instancing, so the shared part is written once per use. A shape animated in a way one easing curve cannot reproduce exactly, such as width and height on different keyframes, is sampled once per frame instead, and the conversion says so.
+One tool's output feeding several tools is fine: Lottie has no instancing, so the shared part is written once per use. A shape animated in a way one easing curve cannot reproduce exactly, such as width and height on different keyframes, is sampled once per frame instead, and the conversion says so. So is a property that steps on one axis while it eases on the other.
+
+A `Step Out` key takes its value straight after the key before it, between two frames. A Lottie hold changes on a keyframe, so the jump is written on the next whole frame: every frame shows what Fusion shows, and the conversion says so.
 
 **Not yet:** keyframed polylines and paths for points, `Sides` and `Points` changing over time, `Text+`, transformed or blended `Merge`s, the other shape tools (`sBoolean`, `sDuplicate`, `sGrid`, `sOutline`, `sExpand`, `sJitter`).
 

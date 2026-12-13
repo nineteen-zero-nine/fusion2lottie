@@ -11,14 +11,17 @@ END = 20
 
 
 def spline(name, keys):
-    """keys: [(frame, value)], eased in and out."""
+    """keys: [(frame, value)], eased in and out; a third item is a key flag ("StepIn", "StepOut"), which steps the
+    segment ending at that key."""
     rows = []
-    for i, (t, v) in enumerate(keys):
+    for i, (t, v, *flag) in enumerate(keys):
         parts = [f"{v}"]
         if i > 0:
             parts.append(f"LH = {{ {t - (t - keys[i - 1][0]) / 3:.4f}, {v} }}")
         if i < len(keys) - 1:
             parts.append(f"RH = {{ {t + (keys[i + 1][0] - t) / 3:.4f}, {v} }}")
+        if flag:
+            parts.append(f"Flags = {{ {flag[0]} = true }}")
         rows.append(f"[{t}] = {{ {', '.join(parts)} }},")
     return f"{name} = BezierSpline {{ KeyFrames = {{ {' '.join(rows)} }} }},"
 
@@ -151,5 +154,27 @@ comp("sampled", [
 (OUT / "sampled.comp").write_text((OUT / "sampled.comp").read_text().replace(
     "\tTools = {\n", '\tTools = {\n\t\tWobbleAngle = Shake { Inputs = { RandomSeed = Input { Value = 7 }, '
     'Smoothness = Input { Value = 4 }, XMinimum = Input { Value = -30 }, XMaximum = Input { Value = 30 } } },\n', 1))
+
+# Stepped keys: the kept frames (0, 5, 10, 15, 20) fall inside the stepped segments, not on their keys.
+comp("stepped", [
+    ("Hop", tool("Hop", "sRectangle", {"Width": "Value = 0.1", "Height": "Value = 0.1", **color(0.9, 0.35, 0.2)},
+                 anim={"Translate.X": [(0, -0.3), (3, -0.1, "StepIn"), (8, 0.1, "StepIn"), (13, 0.3, "StepIn"),
+                                       (18, 0, "StepIn")],
+                       "Translate.Y": [(0, 0.32), (3, 0.38, "StepIn"), (8, 0.32, "StepIn"), (13, 0.38, "StepIn"),
+                                       (18, 0.32, "StepIn")]})),
+    ("Grow", tool("Grow", "sRectangle", {**at(-0.25, 0.08), "Height": "Value = 0.1", **color(0.2, 0.75, 0.7)},
+                  anim={"Width": [(0, 0.05), (4, 0.15, "StepIn"), (9, 0.25, "StepIn"), (14, 0.35, "StepIn")]})),
+    ("Snap", tool("Snap", "sEllipse", {**at(0.25, 0.08), "Width": "Value = 0.2", **color(0.93, 0.9, 0.85)},
+                  anim={"Height": [(0, 0.05), (8, 0.2, "StepOut"), (16, 0.1, "StepOut")]})),
+    # Eased, then held, then eased again, in one spline.
+    ("Turn", tool("Turn", "sRectangle", {**at(-0.25, -0.25), "Width": "Value = 0.3", "Height": "Value = 0.06",
+                                         **color(0.93, 0.9, 0.85)},
+                  anim={"Angle": [(0, 0), (8, 40), (14, 90, "StepIn"), (20, 130)]})),
+    ("Light", tool("Light", "sEllipse", {**at(0.25, -0.25), "Width": "Value = 0.2", "Height": "Value = 0.2"},
+                   anim={"Red": [(0, 0.9), (7, 0.2, "StepIn"), (12, 0.93, "StepIn")],
+                         "Green": [(0, 0.35), (7, 0.75, "StepIn"), (12, 0.9, "StepIn")],
+                         "Blue": [(0, 0.2), (7, 0.7, "StepIn"), (12, 0.85, "StepIn")],
+                         "Opacity": [(0, 1), (17, 0.4, "StepOut")]})),
+])
 
 print("wrote", ", ".join(sorted(p.stem for p in OUT.glob("*.comp"))))
