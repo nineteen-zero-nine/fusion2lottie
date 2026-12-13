@@ -155,3 +155,116 @@ def test_outlines_keep_fusions_joins_caps_and_width(primitives):
 def test_write_on_becomes_a_trim(primitives):
     trim = next(item for item in find(primitives["write-on"], "Sliding")["it"] if item["ty"] == "tm")
     assert trim["o"]["a"] == 1 and trim["e"]["k"] == pytest.approx(0.3 * (100 - 0.01) + 0.01)
+
+
+# What Fusion itself reports for the stepped fixture's inputs at frames 0 to 20, in Resolve 21.2.
+FUSION_STEPPED = {
+    "Hop.Translate.X": [-0.3] * 3 + [-0.1] * 5 + [0.1] * 5 + [0.3] * 5 + [0.0] * 3,
+    "Hop.Translate.Y": [0.32] * 3 + [0.38] * 5 + [0.32] * 5 + [0.38] * 5 + [0.32] * 3,
+    "Grow.Width": [0.05] * 4 + [0.15] * 5 + [0.25] * 5 + [0.35] * 7,
+    "Snap.Height": [0.05] + [0.2] * 8 + [0.1] * 12,  # Step Out: the next key's value from the frame after a key
+    "Turn.Angle": [0.0, 1.7187, 6.2499, 12.6562, 20.0, 27.3438, 33.7501, 38.2813, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0,
+                   90.0, 92.963, 100.3704, 110.0, 119.6296, 127.037, 130.0],  # eased, held from 8 to 14, eased
+    "Light.Red": [0.9] * 7 + [0.2] * 5 + [0.93] * 9,
+    "Light.Green": [0.35] * 7 + [0.75] * 5 + [0.9] * 9,
+    "Light.Blue": [0.2] * 7 + [0.7] * 5 + [0.85] * 9,
+    "Light.Opacity": [1.0] + [0.4] * 20,
+}
+
+
+@pytest.fixture(scope="module")
+def stepped():
+    return convert(parse((FIXTURES / "stepped.comp").read_text()), fps=30)
+
+
+def extent(path, frame, dim):
+    """How far a keyframed path reaches from its centre along one axis: half its width or height."""
+    return max(abs(vertex_at(path, frame, i)[dim]) for i in range(len(path["k"][0]["s"][0]["v"])))
+
+
+def test_stepped_keys_play_back_at_fusions_values(stepped):
+    lottie, _ = stepped
+    hop, turn, light = (transform_of(find(lottie, name)) for name in ("Hop", "Turn", "Light"))
+    fill = next(item for item in find(lottie, "Light")["it"] if item["ty"] == "fl")
+    for frame in range(21):
+        def fusion(name):
+            return FUSION_STEPPED[name][frame]
+
+        assert value_at(hop["p"], frame, 0) == pytest.approx(256 + fusion("Hop.Translate.X") * 512)
+        assert value_at(hop["p"], frame, 1) == pytest.approx(256 - fusion("Hop.Translate.Y") * 512)
+        assert extent(path_of(lottie, "Grow"), frame, 0) == pytest.approx(fusion("Grow.Width") * 512 / 2)
+        assert extent(path_of(lottie, "Snap"), frame, 1) == pytest.approx(fusion("Snap.Height") * 512 / 2)
+        assert value_at(turn["r"], frame) == pytest.approx(-fusion("Turn.Angle"), abs=1e-3)
+        for dim, channel in enumerate(("Red", "Green", "Blue")):
+            assert value_at(fill["c"], frame, dim) == pytest.approx(fusion(f"Light.{channel}"))
+        assert value_at(light["o"], frame) == pytest.approx(fusion("Light.Opacity") * 100)
+
+
+def holds(prop):
+    return [(k["t"], bool(k.get("h"))) for k in prop["k"]]
+
+
+def test_stepped_keys_become_hold_keyframes_not_samples(stepped):
+    lottie, _ = stepped
+    hop = transform_of(find(lottie, "Hop"))["p"]  # X and Y step together: one hold keyframe for both
+    assert holds(hop) == [(0, True), (3, True), (8, True), (13, True), (18, False)]
+    assert all("o" not in k and "i" not in k for k in hop["k"])
+    assert holds(path_of(lottie, "Grow")) == [(0, True), (4, True), (9, True), (14, False)]
+    turn = transform_of(find(lottie, "Turn"))["r"]
+    assert holds(turn) == [(0, False), (8, True), (14, False), (20, False)]
+    assert "o" in turn["k"][0] and "o" not in turn["k"][1] and "o" in turn["k"][2]
+
+
+def test_step_out_jumps_on_the_frame_after_the_key_before(stepped):
+    lottie, notes = stepped
+    # Fusion jumps straight after a key; a Lottie hold jumps on a keyframe, so the first frame after gets one.
+    assert holds(path_of(lottie, "Snap")) == [(0, True), (1, True), (8, True), (9, True), (16, False)]
+    assert holds(transform_of(find(lottie, "Light"))["o"]) == [(0, True), (1, True), (17, False)]
+    assert [n for n in notes if n.startswith("Step Out")] == [
+        "Step Out: the jump lands on the next whole frame (Fusion jumps straight after the key before)"]
+
+
+def turning(flags, second=10):
+    """A bar whose Angle goes 0.1, 0.5, 0.9 over three keys, the middle one carrying `flags`."""
+    return parse(comp_with(
+        'Bar = sRectangle { Inputs = { Angle = Input { SourceOp = "BarAngle", Source = "Value" } } },'
+        f'BarAngle = BezierSpline {{ KeyFrames = {{ [0] = {{ 0.1 }}, [{second}] = {{ 0.5, Flags = {{ {flags} }} }}, '
+        '[20] = { 0.9 } } },'
+        'Render = sRender { Inputs = { Input = Input { SourceOp = "Bar", Source = "Output" } } },'))
+
+
+def angles(comp):
+    rotation = transform_of(find(convert(comp)[0], "Bar"))["r"]
+    return rotation, [round(-value_at(rotation, frame), 4) for frame in range(10)]
+
+
+def test_a_flag_steps_the_segment_that_ends_at_its_key():
+    # Fusion's values for these keys in Resolve 21.2: the flag sits on the key at 10 and changes frames 1 to 9.
+    assert angles(turning("StepIn = true"))[1] == [0.1] * 10
+    assert angles(turning("StepOut = true"))[1] == [0.1] + [0.5] * 9
+    rotation, values = angles(turning("StepOut = true", second=1))
+    assert values[:2] == [0.1, 0.5]
+    assert holds(rotation) == [(0, True), (1, False), (20, False)]  # the next key is the next frame: no extra
+
+
+def test_linear_wins_over_step_in_which_wins_over_step_out():
+    # As Fusion reads keys carrying several flags (and rewrites them when it saves).
+    rotation, values = angles(turning("Linear = true, StepIn = true"))
+    assert values == pytest.approx([0.1 + 0.04 * frame for frame in range(10)])
+    assert holds(rotation) == [(0, False), (10, False), (20, False)]
+    assert angles(turning("StepIn = true, StepOut = true"))[1] == [0.1] * 10
+
+
+def test_a_property_stepping_on_one_axis_and_easing_on_the_other_is_sampled():
+    comp = parse(comp_with(
+        'Box = sRectangle { Inputs = { ["Translate.X"] = Input { SourceOp = "BoxX", Source = "Value" }, '
+        '["Translate.Y"] = Input { SourceOp = "BoxY", Source = "Value" } } },'
+        'BoxX = BezierSpline { KeyFrames = { [0] = { 0 }, [8] = { 0.25, Flags = { StepIn = true } } } },'
+        'BoxY = BezierSpline { KeyFrames = { [0] = { 0 }, [8] = { 0.25 } } },'
+        'Render = sRender { Inputs = { Input = Input { SourceOp = "Box", Source = "Output" } } },'))
+    lottie, notes = convert(comp)
+    position = transform_of(find(lottie, "Box"))["p"]
+    assert len(position["k"]) == 10 and any(n.startswith("sampled once per frame") for n in notes)
+    for frame in range(10):  # a comp without a frame format is 1920 by 1080
+        assert value_at(position, frame, 0) == pytest.approx(960 + (0.25 if frame >= 8 else 0) * 1920)
+        assert value_at(position, frame, 1) == pytest.approx(540 - 0.25 * min(frame, 8) / 8 * 1920)

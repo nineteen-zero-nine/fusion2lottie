@@ -22,6 +22,8 @@ def value_at(prop, frame, dim=0):
         return keys[0]["s"][dim]
     for a, b in zip(keys, keys[1:]):
         if a["t"] <= frame < b["t"]:
+            if a.get("h"):  # a hold keyframe keeps its value until the next one
+                return a["s"][dim]
             x = (frame - a["t"]) / (b["t"] - a["t"])
             y = bezier_ease(a["o"]["x"][dim], a["o"]["y"][dim], a["i"]["x"][dim], a["i"]["y"][dim], x)
             return a["s"][dim] + (b["s"][dim] - a["s"][dim]) * y
@@ -54,6 +56,8 @@ def vertex_at(path_prop, frame, index=0):
         return keys[0]["s"][0]["v"][index]
     for a, b in zip(keys, keys[1:]):
         if a["t"] <= frame < b["t"]:
+            if a.get("h"):
+                return a["s"][0]["v"][index]
             x = (frame - a["t"]) / (b["t"] - a["t"])
             o, i = a["o"], a["i"]
             y = bezier_ease(o["x"], o["y"], i["x"], i["y"], x)

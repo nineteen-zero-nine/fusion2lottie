@@ -7,6 +7,9 @@ cubic-bezier keyframes. Both facts the mapping rests on were checked against Res
   pixels, with the origin at the top left and y pointing down.
 - A Fusion BezierSpline segment is a cubic Bezier in (time, value), the model Lottie's easing uses, so keyframes
   convert exactly. Only channels whose key times differ are sampled once per frame ("baked").
+- A key flagged StepIn or StepOut steps the segment that ends at it: StepIn keeps the value of the key before until
+  the flagged key, StepOut takes the flagged key's value straight after the key before. Both become Lottie hold
+  keyframes. Linear wins over StepIn, which wins over StepOut, as in Fusion.
 
 Inputs driven by an expression or by a modifier other than keyframes can only be evaluated by Fusion. They convert
 when their values are supplied per frame (`samples`, keyed "Tool.Input"): the Resolve script samples them through
@@ -17,6 +20,7 @@ every problem, and `check` returns them.
 """
 from __future__ import annotations
 
+import math
 import re
 
 from . import shapes
@@ -156,8 +160,11 @@ class _Converter:
                               "keyframes convert")
         keys = []
         for t, k in sorted(node["KeyFrames"].items()):
-            keys.append({"t": t, "v": k.items_[0], "lh": k.get("LH"), "rh": k.get("RH"),
-                         "linear": bool(k.get("Flags", {}).get("Linear"))})
+            flags = k.get("Flags", {})
+            linear = bool(flags.get("Linear"))
+            step = None if linear else "in" if flags.get("StepIn") else "out" if flags.get("StepOut") else None
+            keys.append({"t": t, "v": k.items_[0], "lh": k.get("LH"), "rh": k.get("RH"), "linear": linear,
+                         "step": step})
         return keys
 
     def number(self, tool, name, default):
@@ -211,6 +218,8 @@ class _Converter:
             return keys[-1]["v"]
         i = max(j for j in range(len(keys) - 1) if keys[j]["t"] <= t)
         a, b = keys[i], keys[i + 1]
+        if b["step"]:
+            return b["v"] if b["step"] == "out" and t > a["t"] else a["v"]
         (t1, v1), (t2, v2) = self.handles(keys, i)
         lo, hi = 0.0, 1.0  # solve the curve's time for t, then read its value there
         for _ in range(60):
@@ -221,9 +230,12 @@ class _Converter:
         return (1 - s) ** 3 * a["v"] + 3 * (1 - s) ** 2 * s * v1 + 3 * (1 - s) * s * s * v2 + s ** 3 * b["v"]
 
     def ease(self, channel, i):
-        """Lottie's (o.x, o.y, i.x, i.y) for segment i, or None when it cannot be written as one easing curve."""
+        """Lottie's (o.x, o.y, i.x, i.y) for segment i, "in" or "out" for a stepped segment (which holds a value
+        instead of easing), or None when it cannot be written as one easing curve."""
         keys = channel[1]
         a, b = keys[i], keys[i + 1]
+        if b["step"]:
+            return b["step"]
         (t1, v1), (t2, v2) = self.handles(keys, i)
         dt, dv = b["t"] - a["t"], b["v"] - a["v"]
         if abs(dv) < 1e-12:
@@ -249,17 +261,41 @@ class _Converter:
         return self.baked(channels, maps)
 
     def keyframes(self, channels, maps, times):
+        def values(t):
+            return [m(self.value_at(c, t)) for c, m in zip(channels, maps)]
+
         out = []
         for i, t in enumerate(times):
-            kf = {"t": t - self.start, "s": [m(self.value_at(c, t)) for c, m in zip(channels, maps)]}
-            if i < len(times) - 1:
-                eases = [self.ease(c, i) if c[0] == "keys" else (1 / 3, 1 / 3, 2 / 3, 2 / 3) for c in channels]
-                if any(e is None for e in eases):
-                    return None
-                kf["o"] = {"x": [e[0] for e in eases], "y": [e[1] for e in eases]}
-                kf["i"] = {"x": [e[2] for e in eases], "y": [e[3] for e in eases]}
+            kf = {"t": t - self.start, "s": values(t)}
             out.append(kf)
+            if i == len(times) - 1:
+                break
+            eases = [self.ease(c, i) for c in channels if c[0] == "keys"]
+            if any(e is None for e in eases):
+                return None
+            if any(isinstance(e, str) for e in eases):
+                if len(set(eases)) > 1:
+                    return None  # one keyframe holds every channel of a property or none
+                kf["h"] = 1
+                for f in self.landing(t, times[i + 1], eases[0]):
+                    out.append({"t": f - self.start, "s": values(f), "h": 1})
+                continue
+            eases = [self.ease(c, i) if c[0] == "keys" else (1 / 3, 1 / 3, 2 / 3, 2 / 3) for c in channels]
+            kf["o"] = {"x": [e[0] for e in eases], "y": [e[1] for e in eases]}
+            kf["i"] = {"x": [e[2] for e in eases], "y": [e[3] for e in eases]}
         return out
+
+    def landing(self, t, until, step):
+        """Where a stepped segment from t needs a keyframe of its own. A Lottie hold keeps its value until the next
+        keyframe, which is StepIn. StepOut has the next key's value from the first frame after t, so that frame
+        gets a keyframe (unless the next key is already there)."""
+        first = float(math.floor(t) + 1)
+        if step != "out" or first >= until:
+            return []
+        note = "Step Out: the jump lands on the next whole frame (Fusion jumps straight after the key before)"
+        if note not in self.notes:
+            self.notes.append(note)
+        return [first]
 
     def baked(self, channels, maps):
         n = len(channels)
@@ -364,11 +400,20 @@ class _Converter:
             if all(len(e) == 1 and None not in e for e in eases):
                 eases = [e.pop() for e in eases]
                 if self.follows(at, times, eases):
-                    return {"a": 1, "k": [dict({"t": t - self.start, "s": [self.to_path(at(t))]},
-                                               **({"o": {"x": eases[n][0], "y": eases[n][1]},
-                                                   "i": {"x": eases[n][2], "y": eases[n][3]}}
-                                                  if n < len(eases) else {}))
-                                          for n, t in enumerate(times)]}
+                    keyframes = []
+                    for n, t in enumerate(times):
+                        kf = {"t": t - self.start, "s": [self.to_path(at(t))]}
+                        keyframes.append(kf)
+                        if n == len(eases):
+                            break
+                        if isinstance(eases[n], str):
+                            kf["h"] = 1
+                            keyframes += [{"t": f - self.start, "s": [self.to_path(at(f))], "h": 1}
+                                          for f in self.landing(t, times[n + 1], eases[n])]
+                        else:
+                            kf["o"] = {"x": eases[n][0], "y": eases[n][1]}
+                            kf["i"] = {"x": eases[n][2], "y": eases[n][3]}
+                    return {"a": 1, "k": keyframes}
         self.notes.append("a path sampled once per frame")
         return {"a": 1, "k": [{"t": f - self.start, "s": [self.to_path(at(f))], "o": {"x": 0, "y": 0},
                                "i": {"x": 1, "y": 1}} for f in range(self.start, self.end + 1)]}
@@ -376,6 +421,8 @@ class _Converter:
     def follows(self, at, times, eases):
         """Whether blending each segment's end shapes by its easing reproduces the geometry at every frame."""
         for n in range(len(times) - 1):
+            if isinstance(eases[n], str):
+                continue  # a stepped segment holds one shape: nothing to blend
             a, b = at(times[n]), at(times[n + 1])
             for f in range(int(times[n]) + 1, int(times[n + 1])):
                 y = bezier_ease(*eases[n], (f - times[n]) / (times[n + 1] - times[n]))
